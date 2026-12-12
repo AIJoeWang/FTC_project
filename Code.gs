@@ -193,23 +193,9 @@ function getInitialData() {
     const tasks = readTasks_();
     const routineRules = readRoutineRules_();
     const auditLogs = readAuditLogs_(150);
-    const allAdhocData = readAdhocAndFocus_();
-    const allDailyData = readDailyLogsAndActivities_();
-    const adhocData = { todayFocusTaskIds: {}, todayAdhocItems: {} };
-    Object.keys(allAdhocData.todayFocusTaskIds).forEach(function (key) {
-      if (splitDayUserKey_(key).email === caller.email) {
-        adhocData.todayFocusTaskIds[key] = allAdhocData.todayFocusTaskIds[key];
-      }
-    });
-    Object.keys(allAdhocData.todayAdhocItems).forEach(function (key) {
-      if (splitDayUserKey_(key).email === caller.email) {
-        adhocData.todayAdhocItems[key] = allAdhocData.todayAdhocItems[key];
-      }
-    });
-    const dailyData = {
-      dailyActivities: allDailyData.dailyActivities.filter(function (row) { return row.userEmail === caller.email; }),
-      dailyLogs: allDailyData.dailyLogs.filter(function (row) { return row.userEmail === caller.email; })
-    };
+    // 規格 3.4 / 5.1：全員可進行團隊同步檢視與全團隊歷史日誌檢視（寫入仍於 saveTodayWorkbenchData 嚴格限定本人）
+    const adhocData = readAdhocAndFocus_();
+    const dailyData = readDailyLogsAndActivities_();
 
     return {
       ok: true,
@@ -242,10 +228,12 @@ function saveProjectsBatch(projectList, taskList, isNew) {
   return withScriptLock_(function () {
     const caller = getCallerContext_();
     const projects = Array.isArray(projectList) ? projectList : [projectList];
-    const tasks = (Array.isArray(taskList) ? taskList : []).map(function (task) {
-      return Object.assign({}, task);
-    });
+    const shouldReplaceTasks = taskList !== null && taskList !== undefined;
+    const tasks = shouldReplaceTasks
+      ? (Array.isArray(taskList) ? taskList : []).map(function (task) { return Object.assign({}, task); })
+      : [];
     const createdProjectIdMap = {};
+    const skippedDuplicateIds = {};
     const existingProjects = readProjects_();
     const existingTasks = readTasks_();
     const config = readConfigObject_();
@@ -264,6 +252,18 @@ function saveProjectsBatch(projectList, taskList, isNew) {
       const isCreating = isNew || !projMap[incoming.項目ID];
 
       if (isCreating) {
+        // 例行工作生單防重複：同 來源規則ID + 週期鍵 若已存在則直接回傳既有項目
+        if (incoming.來源規則ID && incoming.週期鍵) {
+          const dup = Object.keys(projMap).map(function (k) { return projMap[k]; }).find(function (p) {
+            return p.來源規則ID === incoming.來源規則ID && p.週期鍵 === incoming.週期鍵;
+          });
+          if (dup) {
+            if (incoming.項目ID) skippedDuplicateIds[incoming.項目ID] = true;
+            savedProjects.push(dup);
+            return;
+          }
+        }
+
         // 僅接受唯一且安全的用戶端 ID；否則由伺服器產生，避免衝突與事件屬性注入。
         const requestedId = String(incoming.項目ID || '');
         const requestedIdIsSafe = /^[A-Za-z0-9_-]{1,80}$/.test(requestedId) && !projMap[requestedId];
@@ -283,8 +283,8 @@ function saveProjectsBatch(projectList, taskList, isNew) {
         assertCanEditProject_(caller, current, existingTasks);
 
         // 樂觀鎖版本驗證（防止多人同時開啟同一張卡片後存蓋掉前存）
-        const currentVer = Number(current.版本號) || 1;
-        const incomingVer = Number(incoming.版本號) || 1;
+        const currentVer = toNumberOr_(current.版本號, 1);
+        const incomingVer = toNumberOr_(incoming.版本號, 1);
         if (incomingVer < currentVer) {
           throw new Error('資料版本衝突：「' + current.項目名稱 + '」剛才已被 ' + current.最後更新者 + ' 更新（最新版本 v' + currentVer + '），請重新整理後再儲存。');
         }
@@ -303,16 +303,14 @@ function saveProjectsBatch(projectList, taskList, isNew) {
         appendAuditLog_(caller.name, incoming.項目類型 || '專案', incoming.項目ID, '更新項目', '更新「' + incoming.項目名稱 + '」（v' + incoming.版本號 + '，狀態：' + incoming.狀態 + '）');
       }
 
-      // 若管理員已於系統設定啟用 Google 日曆同步，自動執行單向寫入／更新
-      if (config.啟用日曆同步 && config.目標日曆ID) {
-        projMap[incoming.項目ID].日曆事件ID = syncProjectToCalendar_(projMap[incoming.項目ID], config);
-      }
-
       savedProjects.push(projMap[incoming.項目ID]);
     });
 
-    // 將新項目的用戶端暫存 ID 映射為伺服器 ID，並限制子任務 ID 字元集。
-    tasks.forEach(function (task) {
+    // 將新項目的用戶端暫存 ID 映射為伺服器 ID，並限制子任務 ID 字元集；排除被去重略過之暫存任務
+    const filteredIncomingTasks = tasks.filter(function (task) {
+      return !skippedDuplicateIds[task.項目ID];
+    });
+    filteredIncomingTasks.forEach(function (task) {
       if (createdProjectIdMap[task.項目ID]) task.項目ID = createdProjectIdMap[task.項目ID];
       const taskId = String(task.子任務ID || '');
       if (!/^[A-Za-z0-9_-]{1,80}$/.test(taskId)) task.子任務ID = generateId_('TSK');
@@ -322,10 +320,17 @@ function saveProjectsBatch(projectList, taskList, isNew) {
     const targetProjectIds = {};
     savedProjects.forEach(function (p) { targetProjectIds[p.項目ID] = true; });
 
-    const keptTasks = existingTasks.filter(function (t) {
-      return !targetProjectIds[t.項目ID];
-    });
-    const finalTasks = keptTasks.concat(tasks);
+    let finalTasks = existingTasks;
+    if (shouldReplaceTasks) {
+      const replaceIds = {};
+      savedProjects.forEach(function (p) {
+        if (!skippedDuplicateIds[p.項目ID]) replaceIds[p.項目ID] = true;
+      });
+      const keptTasks = existingTasks.filter(function (t) {
+        return !replaceIds[t.項目ID];
+      });
+      finalTasks = keptTasks.concat(filteredIncomingTasks);
+    }
 
     savedProjects.forEach(function (p) {
       if (p.進度計算模式 === '自動') {
@@ -336,21 +341,29 @@ function saveProjectsBatch(projectList, taskList, isNew) {
           let totalW = 0;
           let doneW = 0;
           pTasks.forEach(function (t) {
-            const w = Number(t.權重) || 1;
+            const w = toNumberOr_(t.權重, 1);
             totalW += w;
             if (t.狀態 === '已完成') doneW += w;
           });
           p.完成進度 = totalW > 0 ? Math.round((doneW / totalW) * 100) : 0;
         }
       }
+
+      // 進度重算完成後，再同步至 Google 日曆，確保事件說明呈現最新進度百分比
+      if (config.啟用日曆同步 && config.目標日曆ID) {
+        p.日曆事件ID = syncProjectToCalendar_(p, config);
+      }
     });
 
     // 寫回工作表
     const finalProjects = Object.keys(projMap).map(function (id) { return projMap[id]; });
     writeProjects_(finalProjects);
-    writeTasks_(finalTasks);
+    if (shouldReplaceTasks) {
+      writeTasks_(finalTasks);
+    }
 
-    return { ok: true, projects: savedProjects, updatedAt: nowStr };
+    const savedTasks = finalTasks.filter(function (t) { return !!targetProjectIds[t.項目ID]; });
+    return { ok: true, projects: savedProjects, tasks: savedTasks, updatedAt: nowStr };
   });
 }
 
@@ -392,17 +405,75 @@ function deleteProject(projectId) {
  * @param {Array<Object>} rulesList
  * @return {Object}
  */
+function isUserInRuleServer_(rule, email, name) {
+  if (!rule) return false;
+  const lowEmail = (email || '').toLowerCase();
+  if ((rule.負責窗口 || '').toLowerCase() === lowEmail) return true;
+  if ((rule.協作成員 || []).some(function (e) { return String(e || '').toLowerCase() === lowEmail; })) return true;
+  if (name && (rule.現在待辦人員 || '').indexOf(name) >= 0) return true;
+  return (rule.子任務範本 || []).some(function (t) {
+    return (t.指派人員 || []).some(function (e) { return String(e || '').toLowerCase() === lowEmail; });
+  });
+}
+
 function saveRoutineRules(rulesList) {
   return withScriptLock_(function () {
     const caller = getCallerContext_();
-    if (caller.role !== 'ADMIN') {
-      throw new Error('權限不足：僅系統管理員（ADMIN）可維護例行規則。');
-    }
     if (!Array.isArray(rulesList)) throw new Error('例行規則資料格式錯誤。');
-    writeRoutineRules_(rulesList);
-    appendAuditLog_(caller.name, '例行規則', 'ROUTINES', '更新規則表', '共維護 ' + (rulesList ? rulesList.length : 0) + ' 條例行自動生成規則');
+
+    let finalRules = rulesList;
+    if (caller.role === 'MEMBER') {
+      // 規格 5.1：一般成員可自行開立新例行規則，並僅能修改自己參與之規則，不可異動或刪除他人規則
+      const existing = readRoutineRules_();
+      const existingMap = {};
+      existing.forEach(function (r) { existingMap[r.規則ID] = r; });
+
+      const incomingMap = {};
+      rulesList.forEach(function (r) {
+        if (r && r.規則ID) incomingMap[r.規則ID] = r;
+      });
+
+      existing.forEach(function (oldRule) {
+        if (!isUserInRuleServer_(oldRule, caller.email, caller.name)) {
+          const matched = incomingMap[oldRule.規則ID];
+          if (!matched) {
+            throw new Error('權限不足：一般成員不可刪除他人負責的例行規則（' + oldRule.規則名稱 + '）。');
+          }
+          if (JSON.stringify(matched) !== JSON.stringify(oldRule)) {
+            throw new Error('權限不足：一般成員不可修改他人負責的例行規則（' + oldRule.規則名稱 + '）。');
+          }
+        }
+      });
+
+      finalRules = rulesList.map(function (r) {
+        const copy = Object.assign({}, r);
+        if (!existingMap[copy.規則ID] && !copy.負責窗口) {
+          copy.負責窗口 = caller.email;
+        }
+        return copy;
+      });
+    }
+
+    writeRoutineRules_(finalRules);
+    appendAuditLog_(caller.name, '例行規則', 'ROUTINES', '更新規則表', '共維護 ' + finalRules.length + ' 條例行自動生成規則');
     const created = runDailyRoutineGeneratorInternal_(caller.email);
     return { ok: true, autoGeneratedCount: created.length, autoGenerated: created };
+  });
+}
+
+/**
+ * 供前端啟動檢查或管理員／成員手動點擊「立即檢查並自動生單」呼叫（統一於 ScriptLock 內去重生單）
+ * @return {Object}
+ */
+function triggerRoutineGeneratorNow() {
+  return withScriptLock_(function () {
+    const caller = getCallerContext_();
+    const created = runDailyRoutineGeneratorInternal_(caller.email);
+    return {
+      ok: true,
+      autoGeneratedCount: created.length,
+      autoGenerated: created
+    };
   });
 }
 
@@ -537,14 +608,22 @@ function saveTodayWorkbenchData(payload) {
  * @param {Object=} optionalCfg 前端傳入設定（選填，背景排程執行時自動讀取設定表）
  * @return {Object} { ok, items, addedCount, syncedAt }
  */
-function syncExternalTodos() {
+function syncExternalTodos(optionalCfg) {
   const caller = getCallerContext_();
-  const cfg = readConfigObject_();
-  const ownerEmail = String(cfg.同步擁有者 || '').trim().toLowerCase();
+  const savedCfg = readConfigObject_();
+  const ownerEmail = String(savedCfg.同步擁有者 || '').trim().toLowerCase();
   if (caller.role !== 'ADMIN' || !ownerEmail || caller.email !== ownerEmail) {
     throw new Error('權限不足：僅同步擁有者管理員可手動執行 Gmail／Tasks 同步。');
   }
-  return syncExternalTodosInternal_(cfg);
+  const effectiveCfg = Object.assign({}, savedCfg);
+  if (optionalCfg && typeof optionalCfg === 'object') {
+    ['啟用Tasks同步', 'Tasks清單名稱', '啟用Gmail標籤同步', 'Gmail同步標籤'].forEach(function (k) {
+      if (Object.prototype.hasOwnProperty.call(optionalCfg, k)) {
+        effectiveCfg[k] = optionalCfg[k];
+      }
+    });
+  }
+  return syncExternalTodosInternal_(effectiveCfg);
 }
 
 function syncExternalTodosTrigger_() {
@@ -782,8 +861,8 @@ function runDailyRoutineGeneratorInternal_(actorEmail) {
   rules.forEach(function (rule) {
     if (!rule.啟用 || !rule.例行週期 || rule.例行週期 === '無' || !rule.基準開始日) return;
 
-    const leadDays = Math.max(0, Number(rule.提前生成天數 || 5));
-    const duration = Math.max(0, Number(rule.作業天數 || 0));
+    const leadDays = Math.max(0, toNumberOr_(rule.提前生成天數, 5));
+    const duration = Math.max(0, toNumberOr_(rule.作業天數, 0));
     const horizonEnd = addDaysStr_(todayStr, leadDays);
     const maxSteps = rule.例行週期 === '每日' ? 90 : 36;
 
@@ -915,7 +994,8 @@ function sendScheduledDigest() {
 
   const projects = readProjects_();
   const tasks = readTasks_();
-  const alertDays = Number(cfg.到期警示天數) || 7;
+  const rules = readRoutineRules_();
+  const alertDays = toNumberOr_(cfg.到期警示天數, 7);
   const webAppUrl = ScriptApp.getService().getUrl() || '';
 
   const teamActiveCount = projects.filter(function (p) { return p.狀態 === '執行中'; }).length;
@@ -948,10 +1028,13 @@ function sendScheduledDigest() {
       return isUserInProjectServer_(p, user.電子郵件, user.姓名, tasks);
     });
 
+    // 篩選未來 10 天內即將自動生單之例行工作預告
+    const upcomingRoutines = getProjectedRoutinesForUserServer_(rules, projects, user.電子郵件, user.姓名, todayStr, 10);
+
     const htmlBody = buildDigestEmailHtml_(
       user, todayStr, urgentTasks, myActiveProjects, projects,
       { activeCount: teamActiveCount, followCount: teamFollowCount, overdueCount: teamOverdueTasks.length },
-      webAppUrl, today
+      webAppUrl, today, upcomingRoutines
     );
 
     try {
@@ -966,14 +1049,50 @@ function sendScheduledDigest() {
     }
   });
 
-  // 記錄本次寄信日（供雙週排程比對）
-  cfg.上次寄信日期 = todayStr;
-  writeConfigObject_(cfg);
+  // 記錄本次寄信日（供雙週排程比對，加鎖避免與設定頁併發衝突）
+  withScriptLock_(function () {
+    const latestCfg = readConfigObject_();
+    latestCfg.上次寄信日期 = todayStr;
+    writeConfigObject_(latestCfg);
+  });
   appendAuditLog_('MailApp 排程', '系統通知', 'MAIL_DIGEST', '定期派送摘要信', '成功寄出 ' + sentCount + ' 封進度摘要通知信');
 }
 
 /**
- * 供管理員從前端或編輯器手動觸發「立即測試寄送」給自己
+ * 計算指定成員於未來 N 天內「尚未生成」的預排例行工作（供通知信預告區塊使用）
+ */
+function getProjectedRoutinesForUserServer_(rules, projects, userEmail, userName, todayStr, horizonDays) {
+  const endStr = addDaysStr_(todayStr, horizonDays || 10);
+  const results = [];
+  (rules || []).forEach(function (rule) {
+    if (!rule.啟用 || !rule.例行週期 || rule.例行週期 === '無' || !rule.基準開始日) return;
+    if (!isUserInRuleServer_(rule, userEmail, userName)) return;
+    const duration = Math.max(0, toNumberOr_(rule.作業天數, 0));
+    const leadDays = Math.max(0, toNumberOr_(rule.提前生成天數, 5));
+    const maxSteps = rule.例行週期 === '每日' ? 90 : 36;
+    for (let step = 0; step < maxSteps; step++) {
+      const occStart = addCycleStep_(rule.基準開始日, rule.例行週期, step);
+      const occEnd = addDaysStr_(occStart, duration);
+      if (occStart > endStr) break;
+      if (occEnd < todayStr) continue;
+      const exists = (projects || []).some(function (p) {
+        return p.來源規則ID === rule.規則ID && p.週期鍵 === occStart;
+      });
+      if (exists) continue;
+      const suffix = buildPeriodSuffix_(occStart, occEnd, rule.例行週期);
+      results.push({
+        項目名稱: rule.規則名稱 + '（' + suffix + '）',
+        預計開始日: occStart,
+        預計完成日: occEnd,
+        預計自動生成日: addDaysStr_(occStart, -leadDays)
+      });
+    }
+  });
+  return results;
+}
+
+/**
+ * 供管理員或成員從前端手動觸發「立即測試寄送」給自己
  */
 function sendTestDigestToMe() {
   const caller = getCallerContext_();
@@ -981,8 +1100,9 @@ function sendTestDigestToMe() {
   const todayStr = formatDate_(today);
   const projects = readProjects_();
   const tasks = readTasks_();
+  const rules = readRoutineRules_();
   const cfg = readConfigObject_();
-  const alertDays = Number(cfg.到期警示天數) || 7;
+  const alertDays = toNumberOr_(cfg.到期警示天數, 7);
 
   const urgentTasks = tasks.filter(function (t) {
     if (t.狀態 === '已完成') return false;
@@ -998,6 +1118,8 @@ function sendTestDigestToMe() {
       isUserInProjectServer_(p, caller.email, caller.name, tasks);
   });
 
+  const upcomingRoutines = getProjectedRoutinesForUserServer_(rules, projects, caller.email, caller.name, todayStr, 10);
+
   const htmlBody = buildDigestEmailHtml_(
     { 姓名: caller.name, 角色: caller.role },
     todayStr, urgentTasks, myActiveProjects, projects,
@@ -1007,7 +1129,8 @@ function sendTestDigestToMe() {
       overdueCount: tasks.filter(function (t) { return t.狀態 !== '已完成' && getDaysDiff_(t.截止日, today) < 0; }).length
     },
     ScriptApp.getService().getUrl() || '',
-    today
+    today,
+    upcomingRoutines
   );
 
   MailApp.sendEmail({
@@ -1021,7 +1144,7 @@ function sendTestDigestToMe() {
 /**
  * 組裝高質感 HTML 進度通知信版面
  */
-function buildDigestEmailHtml_(user, todayStr, urgentTasks, myActiveProjects, allProjects, teamStats, webAppUrl, today) {
+function buildDigestEmailHtml_(user, todayStr, urgentTasks, myActiveProjects, allProjects, teamStats, webAppUrl, today, upcomingRoutines) {
   const projNameMap = {};
   allProjects.forEach(function (p) { projNameMap[p.項目ID] = p.項目名稱; });
 
@@ -1039,13 +1162,27 @@ function buildDigestEmailHtml_(user, todayStr, urgentTasks, myActiveProjects, al
   }).join('');
 
   const projectRows = myActiveProjects.map(function (p) {
+    const pct = Math.max(0, Math.min(100, Number(p.完成進度) || 0));
+    const barColor = p.項目類型 === '例行工作' ? '#14b8a6' : '#7c3aed';
     return '<tr>' +
       '<td style="padding:8px;border-bottom:1px solid #e2e8f0;"><strong>[' + escapeHtml_(p.項目類型) + '] ' + escapeHtml_(p.項目名稱) + '</strong>' +
       '<div style="font-size:11px;color:#475569;margin-top:2px;">階段進度：' + escapeHtml_(p.階段進度說明 || '尚無說明') + '</div></td>' +
-      '<td style="padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap;font-weight:700;color:#4f46e5;">' + (p.完成進度 || 0) + '%（' + escapeHtml_(p.狀態) + '）</td>' +
+      '<td style="padding:8px;border-bottom:1px solid #e2e8f0;white-space:nowrap;font-weight:700;color:#4f46e5;">' + pct + '%（' + escapeHtml_(p.狀態) + '）' +
+      '<div style="width:90px;height:6px;background:#e2e8f0;border-radius:99px;overflow:hidden;margin-top:4px;"><div style="width:' + pct + '%;height:100%;background:' + barColor + ';"></div></div></td>' +
       '<td style="padding:8px;border-bottom:1px solid #e2e8f0;font-size:12px;">待辦：' + escapeHtml_(p.現在待辦人員 || '無') + '<br><span style="color:#64748b;">迄 ' + escapeHtml_(p.預計完成日 || '') + '</span></td>' +
       '</tr>';
   }).join('');
+
+  const routineList = Array.isArray(upcomingRoutines) ? upcomingRoutines : [];
+  const routineBlock = routineList.length > 0
+    ? '<div style="margin-top:16px;padding:12px;border-radius:10px;background:#f0fdfa;border:1px dashed #5eead4;font-size:12px;color:#0f766e;">' +
+      '<strong>🔁 三、近期即將自動生成之例行工作預告：</strong>' +
+      '<ul style="margin:6px 0 0 18px;padding:0;">' +
+      routineList.map(function (pr) {
+        return '<li>' + escapeHtml_(pr.項目名稱) + '（排程 ' + escapeHtml_(pr.預計開始日) + ' ～ ' + escapeHtml_(pr.預計完成日) + '，將於 ' + escapeHtml_(pr.預計自動生成日) + ' 自動生單）</li>';
+      }).join('') +
+      '</ul></div>'
+    : '';
 
   const managerBlock = user.角色 !== 'MEMBER'
     ? '<div style="margin-top:16px;padding:12px;border-radius:10px;background:#eef2ff;font-size:12px;color:#3730a3;">' +
@@ -1070,7 +1207,7 @@ function buildDigestEmailHtml_(user, todayStr, urgentTasks, myActiveProjects, al
     '<table style="width:100%;border-collapse:collapse;font-size:12px;">' +
     '<thead><tr style="background:#f8fafc;text-align:left;"><th style="padding:8px;border-bottom:1px solid #cbd5e1;">項目與最新階段說明</th><th style="padding:8px;border-bottom:1px solid #cbd5e1;">進度</th><th style="padding:8px;border-bottom:1px solid #cbd5e1;">待辦與截止</th></tr></thead>' +
     '<tbody>' + (projectRows || '<tr><td colspan="3" style="padding:10px;text-align:center;color:#64748b;">目前無進行中項目</td></tr>') + '</tbody></table>' +
-    managerBlock + btnBlock +
+    routineBlock + managerBlock + btnBlock +
     '</div></div>';
 }
 
@@ -1298,7 +1435,7 @@ function readSheetObjects_(sheetName) {
     .map(function (row) {
       const obj = {};
       headers.forEach(function (h, i) {
-        obj[h] = row[i] instanceof Date ? formatDate_(row[i]) : row[i];
+        obj[h] = row[i] instanceof Date ? formatSheetDateValue_(h, row[i]) : row[i];
       });
       return obj;
     });
@@ -1399,8 +1536,8 @@ function readRoutineRules_() {
       規則名稱: String(r.規則名稱 || ''),
       例行週期: String(r.例行週期 || '每月'),
       基準開始日: String(r.基準開始日 || ''),
-      作業天數: Number(r.作業天數) || 3,
-      提前生成天數: Number(r.提前生成天數) || 5,
+      作業天數: toNumberOr_(r.作業天數, 3),
+      提前生成天數: toNumberOr_(r.提前生成天數, 5),
       分類標籤: String(r.分類標籤 || ''),
       優先級: String(r.優先級 || '中'),
       負責窗口: String(r.負責窗口 || ''),
@@ -1416,7 +1553,7 @@ function writeRoutineRules_(list) {
   const rows = list.map(function (r) {
     return [
       r.規則ID || generateId_('RUL'), r.規則名稱 || '', r.例行週期 || '每月', r.基準開始日 || '',
-      Number(r.作業天數) || 3, Number(r.提前生成天數) || 5, r.分類標籤 || '', r.優先級 || '中',
+      toNumberOr_(r.作業天數, 3), toNumberOr_(r.提前生成天數, 5), r.分類標籤 || '', r.優先級 || '中',
       r.負責窗口 || '', joinCsv_(r.協作成員), r.現在待辦人員 || '', r.啟用 !== false,
       JSON.stringify(r.子任務範本 || [])
     ];
@@ -1467,7 +1604,7 @@ function readConfigObject_() {
     } else if (typeof DEFAULT_CONFIG[k] === 'boolean') {
       cfg[k] = toBool_(raw, DEFAULT_CONFIG[k]);
     } else if (typeof DEFAULT_CONFIG[k] === 'number') {
-      cfg[k] = Number(raw) || DEFAULT_CONFIG[k];
+      cfg[k] = toNumberOr_(raw, DEFAULT_CONFIG[k]);
     } else {
       cfg[k] = String(raw === null || raw === undefined ? '' : raw);
     }
@@ -1651,16 +1788,41 @@ function addDaysStr_(dateStr, days) {
   return formatDate_(new Date(d.getFullYear(), d.getMonth(), d.getDate() + days));
 }
 
+function formatSheetDateValue_(fieldName, d) {
+  if (!(d instanceof Date)) return d;
+  // Google Sheets 純時間儲存格（如 HH:mm）的年份會落在 1899 年
+  if (d.getFullYear() < 1901 || fieldName === '完成時間') {
+    return Utilities.formatDate(d, Session.getScriptTimeZone(), 'HH:mm');
+  }
+  if (fieldName === '最後更新時間' || fieldName === '時間') {
+    return formatDateTime_(d);
+  }
+  return formatDate_(d);
+}
+
+function toNumberOr_(val, fallback) {
+  if (val === '' || val === null || val === undefined) return fallback;
+  const n = Number(val);
+  return isNaN(n) ? fallback : n;
+}
+
+function addMonthsClamped_(baseDate, monthsToAdd) {
+  const targetYear = baseDate.getFullYear() + Math.floor((baseDate.getMonth() + monthsToAdd) / 12);
+  const targetMonth = ((baseDate.getMonth() + monthsToAdd) % 12 + 12) % 12;
+  const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+  return new Date(targetYear, targetMonth, Math.min(baseDate.getDate(), lastDay));
+}
+
 function addCycleStep_(dateStr, cycle, stepIndex) {
   const d = parseDate_(dateStr);
   if (!d || stepIndex === 0) return dateStr;
-  const res = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  let res = new Date(d.getFullYear(), d.getMonth(), d.getDate());
   if (cycle === '每日') res.setDate(res.getDate() + stepIndex);
   else if (cycle === '每週') res.setDate(res.getDate() + stepIndex * 7);
   else if (cycle === '雙週') res.setDate(res.getDate() + stepIndex * 14);
-  else if (cycle === '每月') res.setMonth(res.getMonth() + stepIndex);
-  else if (cycle === '每季') res.setMonth(res.getMonth() + stepIndex * 3);
-  else if (cycle === '每年') res.setFullYear(res.getFullYear() + stepIndex);
+  else if (cycle === '每月') res = addMonthsClamped_(d, stepIndex);
+  else if (cycle === '每季') res = addMonthsClamped_(d, stepIndex * 3);
+  else if (cycle === '每年') res = addMonthsClamped_(d, stepIndex * 12);
   return formatDate_(res);
 }
 
