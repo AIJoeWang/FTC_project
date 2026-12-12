@@ -527,6 +527,14 @@
       // 當儀表板勾選來自 Google Tasks 的臨時事項完成時，同步回寫 Tasks 狀態
       completeExternalTask(sourceId, isDone) {
         return callGas('completeExternalTask', sourceId, isDone);
+      },
+      // 呼叫後端 ScriptLock 例行生單引擎（防多人併發重複生單）
+      triggerRoutineGeneratorNow() {
+        return callGas('triggerRoutineGeneratorNow');
+      },
+      // 立即寄送一封 MailApp 測試進度摘要信給目前登入者
+      sendTestDigestToMe() {
+        return callGas('sendTestDigestToMe');
       }
     };
 
@@ -613,17 +621,24 @@
       return String(dateRef).slice(0, 4);
     }
 
-    // 依循環週期推移日期（供例行工作自動產生多期使用）
+    function addMonthsClamped(baseDate, monthsToAdd) {
+      const targetYear = baseDate.getFullYear() + Math.floor((baseDate.getMonth() + monthsToAdd) / 12);
+      const targetMonth = ((baseDate.getMonth() + monthsToAdd) % 12 + 12) % 12;
+      const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+      return new Date(targetYear, targetMonth, Math.min(baseDate.getDate(), lastDay));
+    }
+
+    // 依循環週期推移日期（供例行工作自動產生多期使用，含月底日期夾限防溢位）
     function addCycleStep(dateStr, cycle, stepIndex) {
       const d = parseDate(dateStr);
       if (!d || stepIndex === 0) return dateStr;
-      const res = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+      let res = new Date(d.getFullYear(), d.getMonth(), d.getDate());
       if (cycle === '每日') res.setDate(res.getDate() + stepIndex);
       else if (cycle === '每週') res.setDate(res.getDate() + stepIndex * 7);
       else if (cycle === '雙週') res.setDate(res.getDate() + stepIndex * 14);
-      else if (cycle === '每月') res.setMonth(res.getMonth() + stepIndex);
-      else if (cycle === '每季') res.setMonth(res.getMonth() + stepIndex * 3);
-      else if (cycle === '每年') res.setFullYear(res.getFullYear() + stepIndex);
+      else if (cycle === '每月') res = addMonthsClamped(d, stepIndex);
+      else if (cycle === '每季') res = addMonthsClamped(d, stepIndex * 3);
+      else if (cycle === '每年') res = addMonthsClamped(d, stepIndex * 12);
       return formatDate(res);
     }
 
@@ -719,16 +734,27 @@
       return results;
     }
 
-    // 將指定規則的某一期「實體化」為正式看板卡片與子任務
-    function materializeRoutineOccurrence(ruleId, occStart, silent = false) {
+    function canEditRoutineRule(rule) {
+      const u = getCurrentUser();
+      if (u.角色 === 'ADMIN' || u.角色 === 'MANAGER') return true;
+      return isUserInRule(rule, u.電子郵件);
+    }
+
+    function isInboxSyncOwner() {
+      const owner = (state.config?.同步擁有者 || '').trim().toLowerCase();
+      return !!owner && owner === (state.currentUserEmail || '').trim().toLowerCase() && canManageSettings();
+    }
+
+    // 將指定規則的某一期「實體化」為正式看板卡片與子任務（等待後端確認與去重）
+    async function materializeRoutineOccurrence(ruleId, occStart, silent = false) {
       const rule = state.routineRules.find(r => r.規則ID === ruleId);
       if (!rule) return null;
       if (hasMaterializedOccurrence(ruleId, occStart)) return null;
 
-      const duration = Math.max(0, Number(rule.作業天數) || 0);
+      const duration = Math.max(0, Number(rule.作業天數 ?? 0) || 0);
       const occEnd = addDaysToStr(occStart, duration);
       const suffix = buildPeriodSuffix(occStart, occEnd, rule.例行週期);
-      const newId = `RTN-${String(Date.now() + Math.floor(Math.random() * 999)).slice(-5)}`;
+      const newId = `RTN-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
       const now = new Date();
       const ts = `${formatDate(now)} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 
@@ -769,7 +795,7 @@
         const tStart = addDaysToStr(occStart, Number(tpl.開始偏移天) || 0);
         const tEnd = addDaysToStr(tStart, Math.max(0, Number(tpl.持續天數) || 1));
         return {
-          子任務ID: `TSK-${String(Date.now() + idx * 17 + Math.floor(Math.random() * 99)).slice(-5)}`,
+          子任務ID: `TSK-${Date.now()}-${idx}-${Math.floor(100 + Math.random() * 900)}`,
           項目ID: newId,
           子任務名稱: tpl.子任務名稱,
           狀態: '待辦',
@@ -784,116 +810,55 @@
         };
       });
 
-      state.projects.unshift(newProject);
-      state.tasks = state.tasks.concat(newTasks);
-      state.expandedProjects[newId] = true;
-      addAuditLog('例行工作', newId, silent ? '到期前自動生成' : '手動提前生成', `由規則 ${rule.規則ID} 生成「${newProject.項目名稱}」（${occStart} ~ ${occEnd}）`);
+      try {
+        const res = await ApiService.saveProjectsBatch([newProject], newTasks, true);
+        const savedProj = res?.projects?.[0] || newProject;
+        const savedTasks = Array.isArray(res?.tasks) ? res.tasks : newTasks;
 
-      ApiService.saveProjectsBatch([newProject], newTasks, true).catch(err => {
+        if (!state.projects.some(p => p.項目ID === savedProj.項目ID)) {
+          state.projects.unshift(savedProj);
+        }
+        state.tasks = state.tasks.filter(t => t.項目ID !== savedProj.項目ID).concat(savedTasks);
+        state.expandedProjects[savedProj.項目ID] = true;
+        addAuditLog('例行工作', savedProj.項目ID, silent ? '到期前自動生成' : '手動提前生成', `由規則 ${rule.規則ID} 生成「${savedProj.項目名稱}」（${occStart} ~ ${occEnd}）`);
+
+        if (!silent) {
+          showToast(`已提前生成例行卡片：「${savedProj.項目名稱}」並放入待執行欄`, 'success');
+          if (state.dayDetailDate) renderDayDetailModal();
+          if (state.settingsTab === 'routines') renderSettingsContent();
+          renderAll();
+        }
+        return savedProj;
+      } catch (err) {
         console.error('儲存自動生成例行卡片失敗：', err);
         showToast('儲存例行卡片至後端失敗：' + (err?.message || err), 'error');
-      });
-
-      if (!silent) {
-        showToast(`已提前生成例行卡片：「${newProject.項目名稱}」並放入待執行欄`, 'success');
-        if (state.dayDetailDate) renderDayDetailModal();
-        renderAll();
+        return null;
       }
-      return newProject;
     }
 
-    // 掃描所有啟用中之例行規則：凡「距離開始日 <= 提前生成天數」且未生成者，自動生單進看板
-    function runRoutineAutoGenerator(showNotification = false) {
-      const todayStr = formatDate(getTodayDate());
-      const created = [];
-
-      (state.routineRules || []).forEach(rule => {
-        if (!rule.啟用 || !rule.例行週期 || rule.例行週期 === '無') return;
-        const leadDays = Number(rule.提前生成天數 ?? 5);
-        const horizonEnd = addDaysToStr(todayStr, leadDays);
-        const projectedDueNow = getProjectedRoutineEvents(todayStr, horizonEnd, false)
-          .filter(ev => ev.規則ID === rule.規則ID && ev.預計開始日 <= horizonEnd && ev.預計完成日 >= todayStr);
-
-        projectedDueNow.forEach(ev => {
-          const p = materializeRoutineOccurrence(rule.規則ID, ev.預計開始日, true);
-          if (p) created.push(p);
-        });
-      });
-
-      if (showNotification && created.length > 0) {
-        showToast(`🔁 系統已自動生成 ${created.length} 筆（5天內即將到來）之例行卡片：${created.map(c => c.項目名稱).join('、')}`, 'info');
+    // 呼叫後端 ScriptLock 例行生單引擎（防多人併發重複生單），若有新卡片則同步刷新資料
+    async function runRoutineAutoGenerator(showNotification = false) {
+      try {
+        const res = await ApiService.triggerRoutineGeneratorNow();
+        const created = res?.autoGenerated || [];
+        if (created.length > 0) {
+          const refreshed = await ApiService.loadInitialData();
+          state.projects = refreshed.projects || state.projects;
+          state.tasks = refreshed.tasks || state.tasks;
+          state.auditLogs = refreshed.auditLogs || state.auditLogs;
+          state.projects.forEach(p => { state.expandedProjects[p.項目ID] = true; });
+          if (showNotification) {
+            showToast(`🔁 系統已自動生成 ${created.length} 筆近期例行卡片：${created.map(c => c.項目名稱).join('、')}`, 'info');
+          }
+        } else if (showNotification) {
+          showToast('目前沒有尚未生成的到期例行工作', 'info');
+        }
+        return created;
+      } catch (err) {
+        console.error('檢查例行自動生單失敗：', err);
+        if (showNotification) showToast('例行生單檢查失敗：' + (err?.message || err), 'error');
+        return [];
       }
-      return created;
-    }
-
-    // 當例行工作結案時，自動遞補或產生下一期排程
-    function autoSpawnNextRoutineIfNeeded(completedProject) {
-      if (!completedProject || completedProject.項目類型 !== '例行工作') return null;
-      if (!completedProject.例行週期 || completedProject.例行週期 === '無') return null;
-
-      const gKey = completedProject.循環群組ID || completedProject.項目名稱.replace(/（[^（）]*期）$/, '').trim();
-      if (!completedProject.循環群組ID) completedProject.循環群組ID = gKey;
-
-      // 檢查是否已經有排好的下一期未結案項目
-      const existingFuture = state.projects.find(p =>
-        p.項目ID !== completedProject.項目ID &&
-        p.項目類型 === '例行工作' &&
-        p.狀態 !== '已結案' &&
-        (p.循環群組ID === gKey || p.項目名稱.replace(/（[^（）]*期）$/, '').trim() === gKey) &&
-        (p.預計開始日 || '') > (completedProject.預計開始日 || '')
-      );
-
-      if (existingFuture) {
-        return { mode: 'PROMOTED', project: existingFuture };
-      }
-
-      // 尚無下一期：依循環頻率自動衍生下一期與其子任務
-      const nextStart = addCycleStep(completedProject.預計開始日, completedProject.例行週期, 1);
-      const nextEnd = addCycleStep(completedProject.預計完成日, completedProject.例行週期, 1);
-      const suffix = buildPeriodSuffix(nextStart, nextEnd, completedProject.例行週期);
-      const cleanBaseTitle = completedProject.項目名稱.replace(/（[^（）]*期）$/, '').trim();
-      const newId = `RTN-${String(Date.now()).slice(-5)}`;
-      const now = new Date();
-      const ts = `${formatDate(now)} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-
-      const nextP = JSON.parse(JSON.stringify(completedProject));
-      nextP.項目ID = newId;
-      nextP.項目名稱 = `${cleanBaseTitle}（${suffix}）`;
-      nextP.狀態 = '待執行';
-      nextP.預計開始日 = nextStart;
-      nextP.預計完成日 = nextEnd;
-      nextP.實際完成日 = '';
-      nextP.完成進度 = 0;
-      nextP.版本號 = 1;
-      nextP.最後更新時間 = ts;
-      nextP.最後更新者 = state.currentUserEmail;
-      const autoNote = `本期（${completedProject.項目ID}）結案後，系統依「${completedProject.例行週期}」自動滾動產生之下一期排程。`;
-      nextP.階段進度說明 = autoNote;
-      nextP.進度歷程 = [{
-        時間: ts,
-        記錄者: '系統自動循環',
-        狀態: '待執行',
-        待辦人員: nextP.現在待辦人員 || '',
-        內容: autoNote
-      }];
-
-      const origTasks = state.tasks.filter(t => t.項目ID === completedProject.項目ID);
-      const nextTasks = origTasks.map((t, idx) => ({
-        ...JSON.parse(JSON.stringify(t)),
-        子任務ID: `TSK-${String(Date.now() + idx + 1).slice(-5)}`,
-        項目ID: newId,
-        狀態: '待辦',
-        開始日: addCycleStep(t.開始日 || completedProject.預計開始日, completedProject.例行週期, 1),
-        截止日: addCycleStep(t.截止日 || completedProject.預計完成日, completedProject.例行週期, 1),
-        現況說明: '自動循環產生之下一期任務',
-        版本號: 1
-      }));
-
-      state.projects.unshift(nextP);
-      state.tasks = state.tasks.concat(nextTasks);
-      state.expandedProjects[newId] = true;
-      addAuditLog('例行工作', newId, '結案自動循環', `因 ${completedProject.項目ID} 結案，自動產生下期：${nextP.項目名稱}（${nextStart} ~ ${nextEnd}）`);
-      return { mode: 'CREATED', project: nextP };
     }
 
     // 判斷使用者是否參與該項目（含團隊成員或被填寫於現在待辦人員）
@@ -1294,8 +1259,8 @@
           envBadge.className = 'inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-700';
         }
 
-        // 啟動時自動檢查是否有「週期前 N 天」應自動生成之例行工作
-        const autoCreated = runRoutineAutoGenerator(false);
+        // 啟動時呼叫後端 ScriptLock 例行引擎檢查是否有「週期前 N 天」應自動生成之例行工作
+        const autoCreated = await runRoutineAutoGenerator(false);
 
         // 預設展開所有項目於甘特圖，讓管理人員一眼看到主項目與子任務
         state.projects.forEach(p => { state.expandedProjects[p.項目ID] = true; });
@@ -3301,8 +3266,9 @@
             子任務範本: taskTemplates
           };
 
-          state.routineRules.unshift(newRule);
-          const ruleRes = await ApiService.saveRoutineRules(state.routineRules);
+          const nextRules = [newRule, ...state.routineRules];
+          const ruleRes = await ApiService.saveRoutineRules(nextRules);
+          state.routineRules = nextRules;
           addAuditLog('例行規則', ruleId, '建立自動生單規則', `建立「${newRule.規則名稱}」（${newRule.例行週期}・前 ${leadDays} 天自動生成）`);
 
           const autoCreated = ruleRes?.autoGenerated || [];
@@ -3381,7 +3347,8 @@
           }
         }
 
-        state.tasks = state.tasks.filter(t => t.項目ID !== p.項目ID).concat(state.draftTasks);
+        const returnedTasks = Array.isArray(saveRes?.tasks) ? saveRes.tasks : state.draftTasks;
+        state.tasks = state.tasks.filter(t => t.項目ID !== p.項目ID).concat(returnedTasks);
         state.drawerInitialSnapshot = null;
 
         // 若此專案是由「今日工作台」的臨時事項升級而來，回寫升級連結標記
@@ -3842,13 +3809,21 @@
 
     async function setExistingUserColor(idx, hex) {
       if (!canManageSettings()) return;
+      const prevHex = state.users[idx].頭像色碼;
       state.users[idx].頭像色碼 = hex;
       state.editingColorUserIdx = null;
-      await ApiService.saveUsers(state.users);
-      updateCurrentUserUI();
-      renderSettingsContent();
-      renderAll();
-      showToast(`已更新 ${state.users[idx].姓名} 的頭像顏色`, 'success');
+      try {
+        await ApiService.saveUsers(state.users);
+        updateCurrentUserUI();
+        renderSettingsContent();
+        renderAll();
+        showToast(`已更新 ${state.users[idx].姓名} 的頭像顏色`, 'success');
+      } catch (err) {
+        state.users[idx].頭像色碼 = prevHex;
+        console.error(err);
+        showToast('更新頭像顏色失敗：' + (err?.message || err), 'error');
+        renderSettingsContent();
+      }
     }
 
     // 切換 MailApp 通知頻率時即時重繪對應條件欄位（每日不顯示指定星期）
@@ -3900,7 +3875,8 @@
       const r = state.routineRules[idx];
       if (!r) return;
       const prev = r.提前生成天數;
-      r.提前生成天數 = Math.max(1, Math.min(30, Number(days) || 5));
+      const parsedDays = Number(days);
+      r.提前生成天數 = isNaN(parsedDays) ? 5 : Math.max(0, Math.min(30, parsedDays));
       try {
         await ApiService.saveRoutineRules(state.routineRules);
         addAuditLog('例行規則', r.規則ID, '調整提前生成天數', `${r.規則名稱} 改為週期前 ${r.提前生成天數} 天自動生成`);
@@ -4054,6 +4030,8 @@
 
         const rows = state.routineRules.map((r, idx) => {
           const nextOcc = upcomingAll.find(ev => ev.規則ID === r.規則ID);
+          const ruleEditable = canEditRoutineRule(r);
+          const ruleDis = ruleEditable ? '' : 'disabled';
           return `
             <tr class="border-b border-slate-200/50 ${!r.啟用 ? 'opacity-50 bg-slate-50' : ''}">
               <td class="py-2.5 px-3">
@@ -4067,8 +4045,8 @@
               <td class="py-2.5 px-3 whitespace-nowrap">
                 <div class="flex items-center gap-1">
                   <span class="text-[11px] text-slate-500">前</span>
-                  <input type="number" min="1" max="30" value="${r.提前生成天數}" onchange="updateRoutineRuleLeadDays(${idx}, this.value)"
-                         class="w-12 px-1.5 py-0.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-center" />
+                  <input type="number" min="0" max="30" value="${r.提前生成天數}" ${ruleDis} onchange="updateRoutineRuleLeadDays(${idx}, this.value)"
+                         class="w-12 px-1.5 py-0.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-center disabled:bg-slate-100 disabled:text-slate-400" />
                   <span class="text-[11px] text-slate-500">天生單</span>
                 </div>
               </td>
@@ -4079,8 +4057,8 @@
                   : `<span class="text-slate-400">近期皆已生成</span>`}
               </td>
               <td class="py-2.5 px-3 text-right whitespace-nowrap space-x-1">
-                ${nextOcc && r.啟用 ? `<button type="button" onclick="materializeRoutineOccurrence('${r.規則ID}', '${nextOcc.預計開始日}'); renderSettingsContent();" class="px-2 py-1 rounded-lg text-[10px] font-semibold bg-teal-50 text-teal-700 border border-teal-200 hover:bg-teal-600 hover:text-white">⚡ 立即生單</button>` : ''}
-                <button type="button" onclick="toggleRoutineRuleActive(${idx})" class="px-2 py-1 rounded-lg text-[10px] font-semibold ${r.啟用 ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}">
+                ${nextOcc && r.啟用 && ruleEditable ? `<button type="button" onclick="materializeRoutineOccurrence('${r.規則ID}', '${nextOcc.預計開始日}')" class="px-2 py-1 rounded-lg text-[10px] font-semibold bg-teal-50 text-teal-700 border border-teal-200 hover:bg-teal-600 hover:text-white">⚡ 立即生單</button>` : ''}
+                <button type="button" ${ruleDis} onclick="toggleRoutineRuleActive(${idx})" class="px-2 py-1 rounded-lg text-[10px] font-semibold ${r.啟用 ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'} disabled:opacity-50 disabled:cursor-not-allowed">
                   ${r.啟用 ? '啟用中' : '已停用'}
                 </button>
               </td>
@@ -4093,7 +4071,7 @@
             <div>
               <strong>🔁 例行自動生成機制：</strong>每筆例行工作只需設定一次規則與「提前生成天數（預設 5 天）」。到期前先在月曆以虛線預排顯示，一進入前 5 天就由系統自動生成看板卡片與子任務。
             </div>
-            <button type="button" onclick="const created=runRoutineAutoGenerator(true); if(!created.length) showToast('目前沒有尚未生成的到期例行工作','info'); renderSettingsContent(); renderAll();" class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-teal-600 hover:bg-teal-700 text-white shrink-0">
+            <button type="button" onclick="(async()=>{ await runRoutineAutoGenerator(true); renderSettingsContent(); renderAll(); })()" class="px-3 py-1.5 rounded-xl text-xs font-semibold bg-teal-600 hover:bg-teal-700 text-white shrink-0">
               🔄 立即檢查並自動生單
             </button>
           </div>
@@ -4185,9 +4163,11 @@
           </div>
 
           <div class="mt-5 pt-4 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
-            <button type="button" onclick="triggerExternalInboxSync()" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700 transition-all">
-              🔄 立即測試同步 Tasks / Gmail（最後同步：${escapeHtml(state.lastInboxSyncAt)}）
-            </button>
+            ${isInboxSyncOwner()
+              ? `<button type="button" onclick="triggerExternalInboxSync(true)" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700 transition-all">
+                   🔄 立即測試同步 Tasks / Gmail（最後同步：${escapeHtml(state.lastInboxSyncAt)}）
+                 </button>`
+              : `<span class="text-[11px] text-slate-400">僅同步擁有者管理員（${escapeHtml(ownerUser.姓名)}）可執行個人 Tasks / Gmail 同步</span>`}
             ${isAdmin ? `<button type="button" onclick="saveInboxSyncSettings()" class="px-4 py-2 rounded-xl text-xs font-semibold bg-accent-gradient text-white shadow-sm">💾 儲存同步設定與 GAS 排程</button>` : ''}
           </div>
         `;
@@ -4282,9 +4262,14 @@
           </div>
 
           <div class="mt-5 pt-4 border-t border-slate-200/70 flex flex-wrap items-center justify-between gap-2">
-            <button type="button" onclick="openMailPreview()" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:border-violet-400">
-              👁 預覽 MailApp 通知信版面
-            </button>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" onclick="openMailPreview()" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:border-violet-400">
+                👁 預覽 MailApp 通知信版面
+              </button>
+              <button type="button" onclick="sendTestDigestEmail()" class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-700">
+                📧 立即寄送測試信給自己
+              </button>
+            </div>
             ${isAdmin ? `<button type="button" onclick="saveMailSettings()" class="px-4 py-2 rounded-xl text-xs font-semibold bg-accent-gradient text-white shadow-sm">💾 儲存並重建 GAS 排程</button>` : ''}
           </div>
         `;
@@ -4385,13 +4370,19 @@
         接收通知: receiveMail,
         職稱: title || '團隊成員'
       };
-      state.users.push(newUser);
-      await ApiService.saveUsers(state.users);
-      addAuditLog('權限管理', email, '新增授權成員', `新增 ${name}（${role}）至團隊協作名單`);
-      updateCurrentUserUI();
-      renderSettingsContent();
-      renderAll();
-      showToast(`已新增並授權成員：${name}（${role}）`, 'success');
+      const nextUsers = [...state.users, newUser];
+      try {
+        await ApiService.saveUsers(nextUsers);
+        state.users = nextUsers;
+        addAuditLog('權限管理', email, '新增授權成員', `新增 ${name}（${role}）至團隊協作名單`);
+        updateCurrentUserUI();
+        renderSettingsContent();
+        renderAll();
+        showToast(`已新增並授權成員：${name}（${role}）`, 'success');
+      } catch (err) {
+        console.error(err);
+        showToast('新增成員失敗：' + (err?.message || err), 'error');
+      }
     }
 
     async function updateMemberRole(idx, newRole) {
@@ -4411,12 +4402,19 @@
 
       const oldRole = target.角色;
       target.角色 = newRole;
-      await ApiService.saveUsers(state.users);
-      addAuditLog('權限管理', target.電子郵件, '變更角色授權', `${target.姓名}：${oldRole} → ${newRole}`);
-      updateCurrentUserUI();
-      renderSettingsContent();
-      renderAll();
-      showToast(`已將 ${target.姓名} 的權限調整為 ${newRole}`, 'success');
+      try {
+        await ApiService.saveUsers(state.users);
+        addAuditLog('權限管理', target.電子郵件, '變更角色授權', `${target.姓名}：${oldRole} → ${newRole}`);
+        updateCurrentUserUI();
+        renderSettingsContent();
+        renderAll();
+        showToast(`已將 ${target.姓名} 的權限調整為 ${newRole}`, 'success');
+      } catch (err) {
+        target.角色 = oldRole;
+        console.error(err);
+        showToast('更新角色授權失敗：' + (err?.message || err), 'error');
+        renderSettingsContent();
+      }
     }
 
     async function toggleMemberActive(idx) {
@@ -4433,38 +4431,65 @@
         }
       }
 
+      const prevActive = target.啟用;
+      const prevMail = target.接收通知;
       target.啟用 = nextActive;
       if (!nextActive) target.接收通知 = false;
-      await ApiService.saveUsers(state.users);
-      addAuditLog('權限管理', target.電子郵件, nextActive ? '重新啟用帳號' : '停用帳號', `${target.姓名} 帳號狀態改為「${nextActive ? '啟用' : '停用'}」`);
-      updateCurrentUserUI();
-      renderSettingsContent();
-      renderAll();
-      showToast(`已${nextActive ? '重新啟用' : '停用'} ${target.姓名} 的協作權限`, 'info');
+      try {
+        await ApiService.saveUsers(state.users);
+        addAuditLog('權限管理', target.電子郵件, nextActive ? '重新啟用帳號' : '停用帳號', `${target.姓名} 帳號狀態改為「${nextActive ? '啟用' : '停用'}」`);
+        updateCurrentUserUI();
+        renderSettingsContent();
+        renderAll();
+        showToast(`已${nextActive ? '重新啟用' : '停用'} ${target.姓名} 的協作權限`, 'info');
+      } catch (err) {
+        target.啟用 = prevActive;
+        target.接收通知 = prevMail;
+        console.error(err);
+        showToast('更新帳號狀態失敗：' + (err?.message || err), 'error');
+        renderSettingsContent();
+      }
     }
 
     async function updateMemberField(idx, field, val) {
       if (!canManageSettings()) return;
       const target = state.users[idx];
       if (!target) return;
+      const prevVal = target[field];
       target[field] = val;
-      await ApiService.saveUsers(state.users);
-      addAuditLog('權限管理', target.電子郵件, '更新成員資料', `更新 ${target.姓名} 的「${field}」為 ${val}`);
-      renderAll();
-      showToast(`已更新 ${target.姓名} 的設定`, 'success');
+      try {
+        await ApiService.saveUsers(state.users);
+        addAuditLog('權限管理', target.電子郵件, '更新成員資料', `更新 ${target.姓名} 的「${field}」為 ${val}`);
+        renderAll();
+        showToast(`已更新 ${target.姓名} 的設定`, 'success');
+      } catch (err) {
+        target[field] = prevVal;
+        console.error(err);
+        showToast('更新成員資料失敗：' + (err?.message || err), 'error');
+        renderSettingsContent();
+      }
     }
 
     async function saveCalendarSettings() {
+      const prevCfg = { ...state.config };
       state.config.啟用日曆同步 = document.getElementById('cfgCalEnabled').value === 'true';
       state.config.日曆同步範圍 = document.getElementById('cfgCalScope').value;
       state.config.目標日曆ID = document.getElementById('cfgCalId').value.trim();
 
-      await ApiService.saveConfig(state.config);
-      addAuditLog('系統設定', 'CALENDAR', '調整日曆同步設定', `狀態：${state.config.啟用日曆同步 ? '啟用' : '停用'}，範圍：${state.config.日曆同步範圍}`);
-      showToast('已儲存 Google 日曆預留設定', 'success');
+      try {
+        await ApiService.saveConfig(state.config);
+        addAuditLog('系統設定', 'CALENDAR', '調整日曆同步設定', `狀態：${state.config.啟用日曆同步 ? '啟用' : '停用'}，範圍：${state.config.日曆同步範圍}`);
+        showToast('已儲存 Google 日曆預留設定', 'success');
+      } catch (err) {
+        state.config = prevCfg;
+        console.error(err);
+        showToast('儲存日曆設定失敗：' + (err?.message || err), 'error');
+        renderSettingsContent();
+      }
     }
 
     async function saveInboxSyncSettings() {
+      const prevCfg = { ...state.config };
       state.config.啟用Tasks同步 = !!document.getElementById('cfgTasksEnabled')?.checked;
       state.config.Tasks清單名稱 = (document.getElementById('cfgTasksListName')?.value || '').trim() || '進儀表板';
       state.config.完成時回寫Tasks = !!document.getElementById('cfgTasksWriteback')?.checked;
@@ -4472,12 +4497,20 @@
       state.config.Gmail同步標籤 = (document.getElementById('cfgGmailLabelName')?.value || '').trim() || '待辦進儀表板';
       state.config.外部同步頻率分鐘 = Number(document.getElementById('cfgInboxSyncInterval')?.value) || 10;
 
-      await ApiService.saveConfig(state.config);
-      addAuditLog('系統設定', 'INBOX_SYNC', '更新 Tasks/Gmail 同步', `Tasks清單：${state.config.Tasks清單名稱}｜Gmail標籤：${state.config.Gmail同步標籤}｜每 ${state.config.外部同步頻率分鐘} 分鐘`);
-      showToast('已儲存外部待辦同步設定（部署於 GAS 時將自動建立定時觸發器）', 'success');
+      try {
+        await ApiService.saveConfig(state.config);
+        addAuditLog('系統設定', 'INBOX_SYNC', '更新 Tasks/Gmail 同步', `Tasks清單：${state.config.Tasks清單名稱}｜Gmail標籤：${state.config.Gmail同步標籤}｜每 ${state.config.外部同步頻率分鐘} 分鐘`);
+        showToast('已儲存外部待辦同步設定（已同步重建 GAS 定時觸發器）', 'success');
+      } catch (err) {
+        state.config = prevCfg;
+        console.error(err);
+        showToast('儲存外部同步設定失敗：' + (err?.message || err), 'error');
+        renderSettingsContent();
+      }
     }
 
     async function saveMailSettings() {
+      const prevCfg = { ...state.config };
       state.config.啟用通知 = document.getElementById('cfgMailEnabled').value === 'true';
       state.config.通知頻率 = document.getElementById('cfgMailFreq').value;
       if (state.config.通知頻率 === 'DAILY') {
@@ -4487,12 +4520,31 @@
         if (dayEl) state.config.通知星期或日期 = dayEl.value;
       }
       state.config.寄送小時 = document.getElementById('cfgMailHour').value;
-      state.config.到期警示天數 = Number(document.getElementById('cfgAlertDays').value) || 7;
+      const parsedAlert = Number(document.getElementById('cfgAlertDays').value);
+      state.config.到期警示天數 = isNaN(parsedAlert) ? 7 : Math.max(1, Math.min(30, parsedAlert));
 
-      await ApiService.saveConfig(state.config);
-      addAuditLog('系統設定', 'CONFIG', '調整 MailApp 排程', getMailScheduleSummary(state.config));
-      showToast(`已儲存排程：${getMailScheduleSummary(state.config)}`, 'success');
-      renderKpis();
+      try {
+        await ApiService.saveConfig(state.config);
+        addAuditLog('系統設定', 'CONFIG', '調整 MailApp 排程', getMailScheduleSummary(state.config));
+        showToast(`已儲存排程：${getMailScheduleSummary(state.config)}`, 'success');
+        renderKpis();
+      } catch (err) {
+        state.config = prevCfg;
+        console.error(err);
+        showToast('儲存 MailApp 排程失敗：' + (err?.message || err), 'error');
+        renderSettingsContent();
+      }
+    }
+
+    async function sendTestDigestEmail() {
+      try {
+        showToast('⏳ 正在寄送測試摘要信至您的信箱...', 'info');
+        const res = await ApiService.sendTestDigestToMe();
+        showToast(`📧 已寄出測試進度摘要信至 ${res?.sentTo || state.currentUserEmail}`, 'success');
+      } catch (err) {
+        console.error(err);
+        showToast('測試寄信失敗：' + (err?.message || err), 'error');
+      }
     }
 
     function openMailPreview() {
@@ -4809,10 +4861,17 @@
     }
 
     // 觸發免 GCP 自動拉取：從 Google Tasks（Gmail/Chat 原生加入）與 Gmail 指定標籤同步臨時待辦
-    async function triggerExternalInboxSync() {
+    async function triggerExternalInboxSync(useFormValues = false) {
       if (state.syncingInbox) return;
-      const c = state.config;
-      if (!c.啟用Tasks同步 && !c.啟用Gmail標籤同步) {
+      const syncCfg = useFormValues ? {
+        ...state.config,
+        啟用Tasks同步: !!document.getElementById('cfgTasksEnabled')?.checked,
+        Tasks清單名稱: (document.getElementById('cfgTasksListName')?.value || '').trim() || '進儀表板',
+        啟用Gmail標籤同步: !!document.getElementById('cfgGmailLabelEnabled')?.checked,
+        Gmail同步標籤: (document.getElementById('cfgGmailLabelName')?.value || '').trim() || '待辦進儀表板'
+      } : state.config;
+
+      if (!syncCfg.啟用Tasks同步 && !syncCfg.啟用Gmail標籤同步) {
         showToast('請先於「⚙️ 權限與設定 → 📥 Tasks/Gmail 同步」啟用至少一項同步管道', 'error');
         return;
       }
@@ -4821,10 +4880,10 @@
       if (state.todayModalOpen) renderTodayModal();
 
       try {
-        const res = await ApiService.syncExternalTodos(c);
+        const res = await ApiService.syncExternalTodos(syncCfg);
         const incoming = res?.items || [];
         const todayStr = formatDate(getTodayDate());
-        const ownerEmail = c.同步擁有者 || state.currentUserEmail;
+        const ownerEmail = (state.config.同步擁有者 || state.currentUserEmail).toLowerCase();
         const key = getDayUserKey(todayStr, ownerEmail);
         if (!state.todayAdhocItems[key]) state.todayAdhocItems[key] = [];
 
@@ -4833,15 +4892,17 @@
           if (item.sourceId && state.syncedSourceIds[item.sourceId]) return; // Source_ID 防重複
           if (item.sourceId) state.syncedSourceIds[item.sourceId] = true;
           state.todayAdhocItems[key].unshift({
-            id: 'ADH-' + String(Date.now() + Math.floor(Math.random() * 999)).slice(-5),
+            id: item.id || ('ADH-' + Date.now() + '-' + Math.floor(100 + Math.random() * 900)),
             title: item.title,
             done: false,
             doneAt: '',
-            note: '',
+            note: item.note || '',
             source: item.source || 'TASKS_GMAIL',
             sourceId: item.sourceId || '',
             sourceMeta: item.sourceMeta || '',
-            sourceUrl: item.sourceUrl || ''
+            sourceUrl: item.sourceUrl || '',
+            promotedToId: item.promotedToId || '',
+            promotedToLabel: item.promotedToLabel || ''
           });
           addedCount++;
         });
@@ -4963,19 +5024,34 @@
       item.doneAt = checked ? timeStr : '';
 
       const isFromTasks = item.source === 'TASKS_GMAIL' || item.source === 'TASKS_CHAT';
+      let tasksWritebackOk = false;
+      let tasksWritebackErr = '';
       if (isFromTasks && item.sourceId && state.config.完成時回寫Tasks) {
-        await ApiService.completeExternalTask(item.sourceId, checked);
+        try {
+          const wbRes = await ApiService.completeExternalTask(item.sourceId, checked);
+          if (wbRes && wbRes.ok) {
+            tasksWritebackOk = true;
+          } else {
+            tasksWritebackErr = wbRes?.message || '回寫失敗';
+          }
+        } catch (wbErr) {
+          tasksWritebackErr = wbErr?.message || String(wbErr);
+        }
       }
 
       if (checked) {
         const srcDesc = item.sourceMeta ? `（${item.sourceMeta}）` : '';
         recordDailyActivity('ADHOC_DONE', item.id, '', item.title, item.note ? `臨時事項完成：${item.note}` : `臨時插單／雜事已完成${srcDesc}`, state.todayViewUserEmail);
-        showToast(
-          isFromTasks && state.config.完成時回寫Tasks
-            ? '已完成並記入今日成果，同時回寫 Google Tasks 狀態！'
-            : '已完成臨時事項並記入今日實際成果',
-          'success'
-        );
+        if (tasksWritebackErr) {
+          showToast(`已完成並記入今日成果，但 Google Tasks 回寫失敗：${tasksWritebackErr}`, 'info');
+        } else {
+          showToast(
+            tasksWritebackOk
+              ? '已完成並記入今日成果，同時回寫 Google Tasks 狀態！'
+              : '已完成臨時事項並記入今日實際成果',
+            'success'
+          );
+        }
       } else {
         removeDailyActivityByRef('ADHOC_DONE', item.id, state.todayViewUserEmail);
       }
@@ -5028,6 +5104,11 @@
       const now = new Date();
       const ts = `${formatDate(now)} ${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 
+      // 儲存前建立快照，若後端寫入失敗（如版本衝突或權限不足）可完整還原
+      const taskBackup = JSON.parse(JSON.stringify(task));
+      const parentBackup = JSON.parse(JSON.stringify(parent));
+      const activitiesBackup = state.dailyActivities.slice();
+
       if (note) {
         task.現況說明 = note;
         // 同步寫入主專案階段進度歷程，確保看板與年度回顧完全一致
@@ -5078,8 +5159,12 @@
         renderAll();
         showToast('已更新專案進度並自動計入「今日實際成果」！', 'success');
       } catch (err) {
+        Object.assign(task, taskBackup);
+        Object.assign(parent, parentBackup);
+        state.dailyActivities = activitiesBackup;
         console.error(err);
         showToast('儲存快速回報失敗：' + (err?.message || err), 'error');
+        renderTodayModal();
       }
     }
 
@@ -5504,13 +5589,63 @@
           <!-- ===== 左欄：當天要做的事情（系統自動帶入 + 自選焦點 + 臨時事項） ===== -->
           <div class="space-y-3.5">
             <!-- 區塊 1：系統自動撈出急件與待辦 -->
+            <div class="bg-white/80 rounded-2xl p-3.5 border border-rose-200/80 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-bold text-rose-800">🔥 系統自動帶入（逾期／今日截止／待辦正是你・${autoList.length} 項）</div>
+                <span class="text-[10px] text-slate-400">勾選完成或點「📝 記進度／移轉」即同步寫入右側成果</span>
+              </div>
+              <div class="space-y-2">
+                ${autoList.length === 0
+                  ? `<div class="py-3 text-center text-[11px] text-slate-400 bg-white/70 rounded-xl border border-dashed border-slate-200">今日無逾期、到期或待辦鎖定之急件任務！</div>`
+                  : autoList.map(item => renderWorkbenchTaskRow(item.task, item.project, item.reasons, false)).join('')}
+              </div>
+            </div>
+
+            <!-- 區塊 2：自選今日焦點 -->
+            <div class="bg-white/80 rounded-2xl p-3.5 border border-amber-200/80 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div class="text-xs font-bold text-amber-800">⭐ 自選今日焦點（${focusList.length} 項）</div>
+                ${canOperate ? `
+                  <button type="button" onclick="state.showFocusPicker=!state.showFocusPicker;renderTodayModal();"
+                          class="px-2.5 py-1 rounded-lg text-[11px] font-semibold ${state.showFocusPicker ? 'bg-amber-500 text-white' : 'bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800'} transition-colors">
+                    ${state.showFocusPicker ? '✕ 收合挑選' : '＋ 挑選今日焦點'}
+                  </button>
+                ` : ''}
+              </div>
+              ${state.showFocusPicker && canOperate ? `
+                <div class="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-1.5 max-h-44 overflow-y-auto">
+                  <div class="text-[10px] font-bold text-amber-800">點擊下方進行中子任務加入今日焦點清單：</div>
+                  ${focusCandidates.length === 0
+                    ? `<div class="text-[11px] text-slate-400 py-1">目前無其他可挑選之進行中子任務</div>`
+                    : focusCandidates.map(t => {
+                        const p = projMap.get(t.項目ID);
+                        return `
+                          <button type="button" onclick="toggleFocusTask('${t.子任務ID}')"
+                                  class="w-full text-left px-2.5 py-1.5 rounded-lg bg-white hover:bg-amber-100/70 border border-amber-200/60 flex items-center justify-between gap-2 transition-colors">
+                            <div class="min-w-0">
+                              <div class="text-xs font-semibold text-slate-800 truncate">${escapeHtml(t.子任務名稱)}</div>
+                              <div class="text-[10px] text-slate-500 truncate">${escapeHtml(p?.項目名稱 || '')}・迄 ${escapeHtml(t.截止日 || '未定')}</div>
+                            </div>
+                            <span class="text-[10px] font-bold text-amber-700 shrink-0">＋ 加入</span>
+                          </button>
+                        `;
+                      }).join('')}
+                </div>
+              ` : ''}
+              <div class="space-y-2">
+                ${focusList.length === 0
+                  ? `<div class="py-2.5 text-center text-[11px] text-slate-400">尚未挑選今日焦點，可點右上角「＋ 挑選今日焦點」從進行中專案加入</div>`
+                  : focusList.map(item => renderWorkbenchTaskRow(item.task, item.project, [], true)).join('')}
+              </div>
+            </div>
+
             <!-- 區塊 3：快速手打與 Tasks / Gmail / Chat 自動同步之臨時事項 -->
             <div class="bg-white/80 rounded-2xl p-3.5 border border-teal-200/80 space-y-2.5">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="text-xs font-bold text-teal-800">⚡ 今日臨時事項／收件匣待辦（${adhocList.filter(a => a.done).length}/${adhocList.length} 完成）</div>
-                ${canOperate ? `
+                ${canOperate && isInboxSyncOwner() ? `
                   <div class="flex items-center gap-1.5">
-                    <button type="button" onclick="triggerExternalInboxSync()" ${state.syncingInbox ? 'disabled' : ''}
+                    <button type="button" onclick="triggerExternalInboxSync(false)" ${state.syncingInbox ? 'disabled' : ''}
                             class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-700 transition-colors disabled:opacity-50"
                             title="免 GCP：讀取 Google Tasks（Gmail/Chat 原生加入）與 Gmail 指定標籤，自動去重匯入">
                       ${state.syncingInbox ? '⏳ 同步中...' : '🔄 同步 Tasks / Gmail'}
