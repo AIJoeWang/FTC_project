@@ -193,8 +193,28 @@ function getInitialData() {
     const tasks = readTasks_();
     const routineRules = readRoutineRules_();
     const auditLogs = readAuditLogs_(150);
-    // 規格 3.4 / 5.1：全員可進行團隊同步檢視與全團隊歷史日誌檢視（寫入仍於 saveTodayWorkbenchData 嚴格限定本人）
-    const adhocData = readAdhocAndFocus_();
+    // 規格 3.4 / 5.1：焦點任務、手動臨時事項與每日成果／歷史日誌提供團隊同步檢視；
+    // 但外部同步（Gmail / Google Tasks）之個人收件匣項目僅回傳給擁有者本人，避免私密信件標題與連結外流
+    const rawAdhocData = readAdhocAndFocus_();
+    const filteredAdhocItems = {};
+    Object.keys(rawAdhocData.todayAdhocItems).forEach(function (key) {
+      const ownerEmail = splitDayUserKey_(key).email;
+      const list = rawAdhocData.todayAdhocItems[key] || [];
+      if (ownerEmail === caller.email) {
+        filteredAdhocItems[key] = list;
+      } else {
+        const publicManualOnly = list.filter(function (item) {
+          return (!item.source || item.source === 'MANUAL') && !item.sourceId && !item.sourceUrl;
+        });
+        if (publicManualOnly.length > 0) {
+          filteredAdhocItems[key] = publicManualOnly;
+        }
+      }
+    });
+    const adhocData = {
+      todayFocusTaskIds: rawAdhocData.todayFocusTaskIds,
+      todayAdhocItems: filteredAdhocItems
+    };
     const dailyData = readDailyLogsAndActivities_();
 
     return {
@@ -233,7 +253,8 @@ function saveProjectsBatch(projectList, taskList, isNew) {
       ? (Array.isArray(taskList) ? taskList : []).map(function (task) { return Object.assign({}, task); })
       : [];
     const createdProjectIdMap = {};
-    const skippedDuplicateIds = {};
+    const skippedDuplicateIncomingIds = {};
+    const skippedDuplicateExistingIds = {};
     const existingProjects = readProjects_();
     const existingTasks = readTasks_();
     const config = readConfigObject_();
@@ -258,7 +279,8 @@ function saveProjectsBatch(projectList, taskList, isNew) {
             return p.來源規則ID === incoming.來源規則ID && p.週期鍵 === incoming.週期鍵;
           });
           if (dup) {
-            if (incoming.項目ID) skippedDuplicateIds[incoming.項目ID] = true;
+            if (incoming.項目ID) skippedDuplicateIncomingIds[incoming.項目ID] = true;
+            skippedDuplicateExistingIds[dup.項目ID] = true;
             savedProjects.push(dup);
             return;
           }
@@ -308,7 +330,7 @@ function saveProjectsBatch(projectList, taskList, isNew) {
 
     // 將新項目的用戶端暫存 ID 映射為伺服器 ID，並限制子任務 ID 字元集；排除被去重略過之暫存任務
     const filteredIncomingTasks = tasks.filter(function (task) {
-      return !skippedDuplicateIds[task.項目ID];
+      return !skippedDuplicateIncomingIds[task.項目ID] && !skippedDuplicateExistingIds[task.項目ID];
     });
     filteredIncomingTasks.forEach(function (task) {
       if (createdProjectIdMap[task.項目ID]) task.項目ID = createdProjectIdMap[task.項目ID];
@@ -316,7 +338,7 @@ function saveProjectsBatch(projectList, taskList, isNew) {
       if (!/^[A-Za-z0-9_-]{1,80}$/.test(taskId)) task.子任務ID = generateId_('TSK');
     });
 
-    // 合併子任務並依權重自動重算主專案完成進度
+    // 合併子任務並依權重自動重算主專案完成進度（被去重略過的既有項目不列入替換，完整保留既有子任務）
     const targetProjectIds = {};
     savedProjects.forEach(function (p) { targetProjectIds[p.項目ID] = true; });
 
@@ -324,7 +346,7 @@ function saveProjectsBatch(projectList, taskList, isNew) {
     if (shouldReplaceTasks) {
       const replaceIds = {};
       savedProjects.forEach(function (p) {
-        if (!skippedDuplicateIds[p.項目ID]) replaceIds[p.項目ID] = true;
+        if (!skippedDuplicateExistingIds[p.項目ID]) replaceIds[p.項目ID] = true;
       });
       const keptTasks = existingTasks.filter(function (t) {
         return !replaceIds[t.項目ID];
@@ -421,13 +443,12 @@ function saveRoutineRules(rulesList) {
     const caller = getCallerContext_();
     if (!Array.isArray(rulesList)) throw new Error('例行規則資料格式錯誤。');
 
-    let finalRules = rulesList;
+    const existing = readRoutineRules_();
+    const existingMap = {};
+    existing.forEach(function (r) { existingMap[r.規則ID] = r; });
+
     if (caller.role === 'MEMBER') {
       // 規格 5.1：一般成員可自行開立新例行規則，並僅能修改自己參與之規則，不可異動或刪除他人規則
-      const existing = readRoutineRules_();
-      const existingMap = {};
-      existing.forEach(function (r) { existingMap[r.規則ID] = r; });
-
       const incomingMap = {};
       rulesList.forEach(function (r) {
         if (r && r.規則ID) incomingMap[r.規則ID] = r;
@@ -444,20 +465,34 @@ function saveRoutineRules(rulesList) {
           }
         }
       });
-
-      finalRules = rulesList.map(function (r) {
-        const copy = Object.assign({}, r);
-        if (!existingMap[copy.規則ID] && !copy.負責窗口) {
-          copy.負責窗口 = caller.email;
-        }
-        return copy;
-      });
     }
+
+    // 嚴格驗證／由伺服器配發安全 規則ID（僅允許英數與 _ -），防止持久型 XSS 注入
+    const usedRuleIds = {};
+    const finalRules = rulesList.map(function (r) {
+      const copy = Object.assign({}, r);
+      const rawId = String(copy.規則ID || '').trim();
+      const isExisting = !!(rawId && existingMap[rawId]);
+      if (isExisting && /^[A-Za-z0-9_-]{1,80}$/.test(rawId) && !usedRuleIds[rawId]) {
+        copy.規則ID = rawId;
+      } else {
+        let newRuleId = generateId_('RUL');
+        while (usedRuleIds[newRuleId] || existingMap[newRuleId]) {
+          newRuleId = generateId_('RUL');
+        }
+        copy.規則ID = newRuleId;
+      }
+      usedRuleIds[copy.規則ID] = true;
+      if (caller.role === 'MEMBER' && !isExisting && !copy.負責窗口) {
+        copy.負責窗口 = caller.email;
+      }
+      return copy;
+    });
 
     writeRoutineRules_(finalRules);
     appendAuditLog_(caller.name, '例行規則', 'ROUTINES', '更新規則表', '共維護 ' + finalRules.length + ' 條例行自動生成規則');
     const created = runDailyRoutineGeneratorInternal_(caller.email);
-    return { ok: true, autoGeneratedCount: created.length, autoGenerated: created };
+    return { ok: true, rules: finalRules, autoGeneratedCount: created.length, autoGenerated: created };
   });
 }
 
@@ -1092,10 +1127,19 @@ function getProjectedRoutinesForUserServer_(rules, projects, userEmail, userName
 }
 
 /**
- * 供管理員或成員從前端手動觸發「立即測試寄送」給自己
+ * 供系統管理員（ADMIN）從前端或編輯器手動觸發「立即測試寄送」給自己（含 60 秒節流保護）
  */
 function sendTestDigestToMe() {
   const caller = getCallerContext_();
+  if (caller.role !== 'ADMIN') {
+    throw new Error('權限不足：僅系統管理員（ADMIN）可寄送測試通知信。');
+  }
+  const cache = CacheService.getScriptCache();
+  const rateKey = 'TEST_MAIL_COOLDOWN_' + caller.email;
+  if (cache.get(rateKey)) {
+    throw new Error('請勿短時間重複寄送測試信，請稍候 1 分鐘再試。');
+  }
+  cache.put(rateKey, '1', 60);
   const today = stripTime_(new Date());
   const todayStr = formatDate_(today);
   const projects = readProjects_();
